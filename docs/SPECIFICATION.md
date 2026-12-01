@@ -5,8 +5,8 @@ A single Maven library with public domain records and a JGit-backed service. One
 
 ## Operations
 - Initialize, open, clone (validate selected tree before materializing).
-- Repository status, staged/unstaged changes, tracked file browsing and bounded blob reads, commit history, revision diff and working diff (untracked files listed in status, not in patch).
-- Commit all eligible changes with explicit identity; branch and lightweight tag creation/listing; activate branch or detached revision; restore a historical tree as a new commit on current branch.
+- Repository status, staged/unstaged changes, tracked file browsing and bounded blob reads, commit history, per-revision changed paths and diff against its parent, arbitrary revision diff and working diff (untracked files listed in status, not in patch).
+- Commit all eligible changes with explicit identity; safely discard eligible pending changes; branch and lightweight tag creation/listing; activate branch or detached revision; restore a historical tree as a new commit on current branch. A restore commit is created after `ConfigurationLifecycle.afterActivation`, so validated filesystem changes produced by the host activation/reload are included in the restored version and the working tree finishes clean.
 - Managed ignore rules plus user rules; mandatory path and content validation independent of ignore semantics.
 - Fetch, fast-forward-only pull and non-forced push with explicit remote and optional credentials. No merge conflict UI, force push, arbitrary reset, or automatic background sync.
 
