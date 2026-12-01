@@ -26,22 +26,47 @@ class GitConfigBranchCoverageTest {
         return config.commit("first", AUTHOR).id();
     }
 
-    @Test void rejectsDuplicateRepositoryAndInvalidHistoryBounds() throws Exception {
+    @Test void rejectsDuplicateRepositoryInitialization() throws Exception {
         Path root = temp.resolve("duplicate");
         try (GitConfig config = GitConfig.initialize(root, ConfigurationPolicy.defaults(), new ConfigurationLifecycle() {})) {
             assertThrows(IOException.class, () -> GitConfig.initialize(root, ConfigurationPolicy.defaults(), new ConfigurationLifecycle() {}));
+        }
+    }
+
+    @Test void rejectsNegativeHistoryLimit() throws Exception {
+        try (GitConfig config = initialized("negative-history")) {
             assertThrows(IllegalArgumentException.class, () -> config.history("HEAD", -1));
+        }
+    }
+
+    @Test void rejectsExcessiveHistoryLimit() throws Exception {
+        try (GitConfig config = initialized("excessive-history")) {
             assertThrows(IllegalArgumentException.class, () -> config.history("HEAD", 10001));
+        }
+    }
+
+    @Test void rejectsOpeningNestedDirectoryAsRepositoryRoot() throws Exception {
+        Path root = temp.resolve("nested-root");
+        try (GitConfig ignored = GitConfig.initialize(root, ConfigurationPolicy.defaults(), new ConfigurationLifecycle() {})) {
             Files.createDirectories(root.resolve("nested"));
             assertThrows(IOException.class, () -> GitConfig.open(root.resolve("nested"), ConfigurationPolicy.defaults(), new ConfigurationLifecycle() {}));
         }
     }
 
-    @Test void validatesEveryManagedRuleFormAndProtectedPathResult() {
+    @Test void rejectsNullConfigurationValidator() {
         assertThrows(NullPointerException.class, () -> new ConfigurationPolicy(List.of(), List.of(), null));
+    }
+
+    @Test void rejectsNegatedManagedIgnoreRule() {
         assertThrows(IllegalArgumentException.class, () -> new ConfigurationPolicy(List.of(), List.of("!allow"), (p,b)->{}));
+    }
+
+    @Test void rejectsManagedIgnoreRulesContainingLineBreaks() {
         assertThrows(IllegalArgumentException.class, () -> new ConfigurationPolicy(List.of(), List.of("bad\nrule"), (p,b)->{}));
         assertThrows(IllegalArgumentException.class, () -> new ConfigurationPolicy(List.of(), List.of("bad\rrule"), (p,b)->{}));
+    }
+
+    @Test void identifiesProtectedAndPublicPaths() {
         ConfigurationPolicy policy = new ConfigurationPolicy(List.of("secret/.*"), List.of("*.tmp"), (p,b)->{});
         assertTrue(policy.protectedPath("secret/value.xml"));
         assertFalse(policy.protectedPath("public/value.xml"));
@@ -200,15 +225,31 @@ class GitConfigBranchCoverageTest {
         }
     }
 
-    @Test void credentialsAreDefensiveAndUnknownRemoteOperationsFail() throws Exception {
+    @Test void credentialsDefensivelyCopyPasswordInputAndOutput() {
         char[] password = "secret".toCharArray();
         GitConfig.Credentials credentials = new GitConfig.Credentials("user", password);
         password[0] = 'X';
         assertArrayEquals("secret".toCharArray(), credentials.password());
+        char[] returned = credentials.password();
+        returned[0] = 'X';
+        assertArrayEquals("secret".toCharArray(), credentials.password());
+    }
+
+    @Test void fetchRejectsUnknownRemote() throws Exception {
         try (GitConfig config = initialized("unknown-remote")) {
-            assertThrows(IOException.class, () -> config.fetch("missing", credentials));
-            assertThrows(IOException.class, () -> config.pull("missing", "main", credentials));
-            assertThrows(IOException.class, () -> config.push("missing", credentials));
+            assertThrows(IOException.class, () -> config.fetch("missing", null));
+        }
+    }
+
+    @Test void pullRejectsUnknownRemote() throws Exception {
+        try (GitConfig config = initialized("unknown-pull-remote")) {
+            assertThrows(IOException.class, () -> config.pull("missing", "main", null));
+        }
+    }
+
+    @Test void pushRejectsUnknownRemote() throws Exception {
+        try (GitConfig config = initialized("unknown-push-remote")) {
+            assertThrows(IOException.class, () -> config.push("missing", null));
         }
     }
 
