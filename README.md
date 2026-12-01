@@ -6,7 +6,7 @@ Git-backed configuration lifecycle management for Java applications. An independ
 
 Java 17+, Maven 3.9+. Run `mvn clean verify`. Install locally with `mvn install`.
 
-The build enforces at least 85% line coverage with JaCoCo. Repository-local
+The build enforces at least 85% line and branch coverage with JaCoCo. Repository-local
 commands are available through `make test`, `make coverage`, `make verify`, and
 `make clean`. The HTML report is generated at `target/site/jacoco/index.html`.
 
