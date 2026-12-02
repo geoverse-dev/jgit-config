@@ -8,7 +8,9 @@ Java 17+, Maven 3.9+. Run `mvn clean verify`. Install locally with `mvn install`
 
 The build enforces at least 85% line and branch coverage with JaCoCo. Repository-local
 commands are available through `make test`, `make coverage`, `make verify`, and
-`make clean`. The HTML report is generated at `target/site/jacoco/index.html`.
+`make clean`. Use `make release-verify` to additionally build the source and
+Javadoc archives required by Maven Central without signing or publishing them.
+The HTML report is generated at `target/site/jacoco/index.html`.
 
 ```xml
 <dependency>
