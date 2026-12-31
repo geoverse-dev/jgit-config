@@ -11,7 +11,21 @@ A single Maven library with public domain records and a JGit-backed service. One
 - Fetch, fast-forward-only pull and non-forced push with explicit remote and optional credentials. No merge conflict UI, force push, arbitrary reset, or automatic background sync.
 
 ## Lifecycle
+Credentials are operation-scoped, non-serializable closeable objects. Callers
+must close them after use; the library clears its temporary transport-provider
+copies on success or failure. The host owns secret sourcing, including process
+environment injection. Environment loading does not belong in this library.
+
 Activation requires a clean tree and existing recovery commit. Validate old and target trees; host quiesces writers in beforeActivation; apply target; validate and reload via hooks; on failure attempt restoration and host rollback; finished releases host locks. Failure to release or recover is surfaced. No atomicity across filesystem and runtime; no crash recovery journal yet. Host must exclude external Git writers and coordinate all application writes; synchronization is per instance only. A branch is not an isolated runtime.
 
 ## Acceptance
+Hosts can attach `RemoteAccessPolicy` to an opened instance to pin exact
+destinations and a 1–300 second transport inactivity timeout. Restricted mode
+checks configured fetch/push URLs and the actual transport URI, rejects rewrite
+and URL-specific HTTP overrides, disables redirects and enables TLS checking.
+Fetch imports branch refs into the requested remote namespace without activating
+them. `remoteState` reports the last observed branch comparison without network
+access. Core also permits explicitly approved file URLs for controlled local
+integrations; hosts decide which schemes are exposed to their users.
+
 Verify initial commits, additions/deletions, diffs, branch switching, detached checkout, tags, historical restore preserving ancestry, rejected dirty activation, policy violations, rollback on reload failure, local bare remote round trip and divergent pull rejection. Current tests cover a subset; remaining cases are release gates. No production compatibility claim until tested.

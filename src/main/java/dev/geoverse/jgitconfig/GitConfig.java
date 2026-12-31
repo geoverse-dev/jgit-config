@@ -20,6 +20,7 @@ public final class GitConfig implements AutoCloseable {
     private final Path root;
     private final ConfigurationPolicy policy;
     private final ConfigurationLifecycle lifecycle;
+    private RemoteAccessPolicy remotePolicy;
     private static final int MAX_FILE = 16 * 1024 * 1024;
     private static final String BEGIN = "# BEGIN JGIT-CONFIG MANAGED", END = "# END JGIT-CONFIG MANAGED";
     public record RepositoryInfo(Path root, String branch, String commit) {}
@@ -30,8 +31,25 @@ public final class GitConfig implements AutoCloseable {
     public record FileInfo(String path, boolean directory) {}
     public record Status(RepositoryInfo repository, List<Change> changes, boolean clean) {}
     public record Remote(String name, String url) {}
+    public record RemoteState(String branch, String localCommit, String remoteCommit, int ahead, int behind) {}
     public record Identity(String name, String email) {}
-    public record Credentials(String username, char[] password) { public Credentials { password = password.clone(); } @Override public char[] password(){return password.clone();} }
+    /** Operation-scoped secret. Callers must close it after use. Never serialize it. */
+    public static final class Credentials implements AutoCloseable {
+        private final String username;
+        private final char[] password;
+        private boolean closed;
+        public Credentials(String username, char[] password) {
+            this.username = Objects.requireNonNull(username);
+            this.password = Objects.requireNonNull(password).clone();
+        }
+        public String username() { return username; }
+        public synchronized char[] password() {
+            if (closed) throw new IllegalStateException("Credentials have been closed");
+            return password.clone();
+        }
+        @Override public synchronized void close() { Arrays.fill(password, '\0'); closed = true; }
+        @Override public String toString() { return "Credentials[redacted]"; }
+    }
     private GitConfig(Git git, ConfigurationPolicy policy, ConfigurationLifecycle lifecycle) throws IOException {
         this.git=git; this.repo=git.getRepository(); this.root=repo.getWorkTree().toPath().toRealPath(); this.policy=Objects.requireNonNull(policy); this.lifecycle=Objects.requireNonNull(lifecycle);
     }
@@ -43,9 +61,17 @@ public final class GitConfig implements AutoCloseable {
         Git git=Git.init().setDirectory(path.toFile()).setInitialBranch("main").call(); try {GitConfig c=new GitConfig(git,policy,lifecycle);c.updateIgnoreRules(List.of());return c;}catch(Exception e){git.close();throw e;}
     }
     private static void safeUrl(String url) throws Exception { URIish uri=new URIish(url); if(uri.getPass()!=null || (uri.getUser()!=null && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme())))) throw new IllegalArgumentException("Embedded credentials forbidden"); if(uri.getScheme()!=null && !Set.of("https","ssh","file").contains(uri.getScheme())) throw new IllegalArgumentException("Unsupported transport"); }
-    private static <T extends TransportCommand<?,?>> T auth(T command, Credentials credentials){if(credentials!=null) command.setCredentialsProvider(new UsernamePasswordCredentialsProvider(credentials.username(),credentials.password()));return command;}
+    @FunctionalInterface interface TransportAction<T> { T call() throws Exception; }
+    static <T> T authenticated(TransportCommand<?,?> command, Credentials credentials, TransportAction<T> action) throws Exception {
+        if (credentials == null) return action.call();
+        char[] secret = credentials.password();
+        UsernamePasswordCredentialsProvider provider = new UsernamePasswordCredentialsProvider(credentials.username(), secret);
+        try { command.setCredentialsProvider(provider); return action.call(); }
+        finally { provider.clear(); Arrays.fill(secret, '\0'); }
+    }
     public static GitConfig cloneRepository(String url, Path path, ConfigurationPolicy policy, ConfigurationLifecycle lifecycle, Credentials credentials) throws Exception {
-        safeUrl(url); Git git=auth(Git.cloneRepository().setURI(url).setDirectory(path.toFile()).setNoCheckout(true),credentials).call();
+        safeUrl(url); CloneCommand command=Git.cloneRepository().setURI(url).setDirectory(path.toFile()).setNoCheckout(true);
+        Git git=authenticated(command,credentials,command::call);
         try {GitConfig c=new GitConfig(git,policy,lifecycle);String head=c.head();c.validateTree(head);git.reset().setMode(ResetCommand.ResetType.HARD).setRef(head).call();return c;}catch(Exception e){git.close();throw e;}
     }
     private String head() throws IOException {ObjectId id=repo.resolve("HEAD");return id==null?null:id.name();}
@@ -86,11 +112,65 @@ public final class GitConfig implements AutoCloseable {
     @FunctionalInterface private interface Action {void run() throws Exception;}
     private void activate(String target,String operation,Action action) throws Exception {activate(target,operation,action,()->{});}
     private void activate(String target,String operation,Action action,Action finishActivation) throws Exception {clean();String old=head();String branch=info().branch();if(old==null)throw new IOException("No recovery commit");validateTree(old);validateTree(target);ConfigurationLifecycle.Context ctx=new ConfigurationLifecycle.Context(old,target,operation);boolean started=false;Exception failure=null;try{lifecycle.beforeActivation(ctx);clean();started=true;action.run();lifecycle.validate(ctx);lifecycle.afterActivation(ctx);finishActivation.run();}catch(Exception e){failure=e;if(started){try{if(branch!=null){git.reset().setMode(ResetCommand.ResetType.HARD).setRef(head()).call();git.checkout().setName(branch).setForced(true).call();git.reset().setMode(ResetCommand.ResetType.HARD).setRef(old).call();}else git.checkout().setName(old).setForced(true).call();lifecycle.onRollback(ctx);}catch(Exception recovery){e.addSuppressed(recovery);}}throw e;}finally{try{lifecycle.finished(ctx);}catch(Exception e){if(failure!=null)failure.addSuppressed(e);else throw e;}}}
-    public synchronized void addRemote(String name,String url) throws Exception {safeUrl(url);git.remoteAdd().setName(name).setUri(new URIish(url)).call();}
-    public synchronized List<Remote> remotes() throws Exception {List<Remote> out=new ArrayList<>();for(RemoteConfig r:git.remoteList().call())for(URIish u:r.getURIs())out.add(new Remote(r.getName(),u.setPass(null).setUser(null).toString()));return List.copyOf(out);}
-    private void checkRemote(String name) throws Exception {RemoteConfig r=new RemoteConfig(repo.getConfig(),name);if(r.getURIs().isEmpty())throw new IOException("Unknown remote");for(URIish u:r.getURIs())safeUrl(u.toString());for(URIish u:r.getPushURIs())safeUrl(u.toString());}
-    public synchronized void fetch(String remote,Credentials credentials) throws Exception {checkRemote(remote);auth(git.fetch().setRemote(remote),credentials).call();}
-    public synchronized void pull(String remote,String branch,Credentials credentials) throws Exception {clean();fetch(remote,credentials);String target=resolve("refs/remotes/"+remote+"/"+branch);try(RevWalk w=new RevWalk(repo)){if(!w.isMergedInto(w.parseCommit(ObjectId.fromString(head())),w.parseCommit(ObjectId.fromString(target))))throw new IOException("Not a fast-forward");}activate(target,"pull",()->git.merge().include(ObjectId.fromString(target)).setFastForward(MergeCommand.FastForwardMode.FF_ONLY).call());}
-    public synchronized void push(String remote,Credentials credentials) throws Exception {checkRemote(remote);String branch=info().branch();if(branch==null)throw new IOException("Detached HEAD");for(RevCommit c:git.log().call())validateTree(c.name());for(PushResult result:auth(git.push().setRemote(remote).setRefSpecs(new RefSpec("refs/heads/"+branch+":refs/heads/"+branch)),credentials).call())for(RemoteRefUpdate u:result.getRemoteUpdates())if(u.getStatus()!=RemoteRefUpdate.Status.OK&&u.getStatus()!=RemoteRefUpdate.Status.UP_TO_DATE)throw new IOException("Push rejected: "+u.getStatus());}
+    public synchronized void configureRemoteAccess(RemoteAccessPolicy access) { remotePolicy=Objects.requireNonNull(access); }
+    private void remoteName(String name) { if(name==null || !name.matches("[A-Za-z0-9][A-Za-z0-9._-]*"))throw new IllegalArgumentException("Invalid remote name"); }
+    public synchronized void addRemote(String name,String url) throws Exception {remoteName(name);safeUrl(url);if(remotePolicy!=null)remotePolicy.check(url);git.remoteAdd().setName(name).setUri(new URIish(url)).call();}
+    public synchronized List<Remote> remotes() throws Exception {List<Remote> out=new ArrayList<>();for(RemoteConfig r:git.remoteList().call())for(URIish u:r.getURIs())out.add(new Remote(r.getName(),u.setPass(null).setUser(null).toString().replaceFirst("[?#].*$","")));return List.copyOf(out);}
+    private void checkRemote(String name) throws Exception {
+        remoteName(name);
+        RemoteConfig r=new RemoteConfig(repo.getConfig(),name);
+        if(r.getURIs().isEmpty())throw new IOException("Unknown remote");
+        if(remotePolicy!=null && (r.getURIs().size()!=1 || r.getPushURIs().size()>1))throw new SecurityException("Multiple remote destinations are not allowed");
+        for(URIish u:r.getURIs()){safeUrl(u.toString());if(remotePolicy!=null)remotePolicy.check(u.toString());}
+        for(URIish u:r.getPushURIs()){safeUrl(u.toString());if(remotePolicy!=null)remotePolicy.check(u.toString());}
+        if(remotePolicy!=null){
+            // Reject URL-specific overrides and rewrite rules before constructing a transport.
+            if(!repo.getConfig().getSubsections("url").isEmpty() || !repo.getConfig().getSubsections("http").isEmpty())throw new SecurityException("Remote transport overrides are not allowed");
+            repo.getConfig().setString("http",null,"followRedirects","false");
+            repo.getConfig().setBoolean("http",null,"sslVerify",true);
+            repo.getConfig().setStringList("http",null,"extraHeader",List.of());
+        }
+    }
+    private <T extends TransportCommand<?,?>> T transport(T command) {
+        command.setTimeout(remotePolicy==null?30:remotePolicy.timeoutSeconds());
+        if(remotePolicy!=null)command.setTransportConfigCallback(t -> remotePolicy.check(t.getURI().toString()));
+        return command;
+    }
+    public synchronized RemoteState remoteState(String remote) throws Exception {
+        checkRemote(remote);
+        String branch=info().branch(), local=head();
+        if(branch==null || local==null)throw new IOException("A saved local branch is required");
+        ObjectId other=repo.resolve("refs/remotes/"+remote+"/"+branch);
+        if(other==null)return new RemoteState(branch,local,null,0,0);
+        int ahead=0,behind=0;
+        try(RevWalk walk=new RevWalk(repo)){
+            walk.markStart(walk.parseCommit(ObjectId.fromString(local)));walk.markUninteresting(walk.parseCommit(other));
+            for(RevCommit ignored:walk)ahead++;
+            walk.reset();walk.markStart(walk.parseCommit(other));walk.markUninteresting(walk.parseCommit(ObjectId.fromString(local)));
+            for(RevCommit ignored:walk)behind++;
+        }
+        return new RemoteState(branch,local,other.name(),ahead,behind);
+    }
+    public synchronized void fetch(String remote,Credentials credentials) throws Exception {
+        checkRemote(remote);
+        FetchCommand command=transport(git.fetch().setRemote(remote).setTagOpt(TagOpt.NO_TAGS).setRemoveDeletedRefs(true)
+                .setRefSpecs(new RefSpec("+refs/heads/*:refs/remotes/"+remote+"/*")));
+        authenticated(command,credentials,command::call);
+    }
+    public synchronized void pull(String remote,String branch,Credentials credentials) throws Exception {
+        clean();
+        if(info().branch()==null || head()==null)throw new IOException("A saved local branch is required");
+        if(!Repository.isValidRefName("refs/heads/"+branch))throw new IllegalArgumentException("Invalid branch");
+        fetch(remote,credentials);String target=resolve("refs/remotes/"+remote+"/"+branch);
+        try(RevWalk w=new RevWalk(repo)){if(!w.isMergedInto(w.parseCommit(ObjectId.fromString(head())),w.parseCommit(ObjectId.fromString(target))))throw new IOException("Not a fast-forward");}
+        if(head().equals(target))return;
+        activate(target,"pull",()->git.merge().include(ObjectId.fromString(target)).setFastForward(MergeCommand.FastForwardMode.FF_ONLY).call());
+    }
+    public synchronized void push(String remote,Credentials credentials) throws Exception {
+        checkRemote(remote);String branch=info().branch();if(branch==null)throw new IOException("Detached HEAD");
+        for(RevCommit c:git.log().call())validateTree(c.name());
+        PushCommand command=transport(git.push().setRemote(remote).setForce(false).setRefSpecs(new RefSpec("refs/heads/"+branch+":refs/heads/"+branch)));
+        for(PushResult result:authenticated(command,credentials,command::call))for(RemoteRefUpdate u:result.getRemoteUpdates())if(u.getStatus()!=RemoteRefUpdate.Status.OK&&u.getStatus()!=RemoteRefUpdate.Status.UP_TO_DATE)throw new IOException("Push rejected: "+u.getStatus());
+    }
     @Override public synchronized void close(){git.close();}
 }
