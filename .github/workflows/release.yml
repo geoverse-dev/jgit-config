@@ -41,12 +41,16 @@ jobs:
         run: |
           set -euo pipefail
           cp pom.xml "target/jgit-config-${RELEASE_VERSION}.pom"
+          cp target/bom.json "target/jgit-config-${RELEASE_VERSION}-bom.json"
+          cp target/bom.xml "target/jgit-config-${RELEASE_VERSION}-bom.xml"
           cd target
           sha256sum \
             "jgit-config-${RELEASE_VERSION}.jar" \
             "jgit-config-${RELEASE_VERSION}-sources.jar" \
             "jgit-config-${RELEASE_VERSION}-javadoc.jar" \
-            "jgit-config-${RELEASE_VERSION}.pom" > SHA256SUMS
+            "jgit-config-${RELEASE_VERSION}.pom" \
+            "jgit-config-${RELEASE_VERSION}-bom.json" \
+            "jgit-config-${RELEASE_VERSION}-bom.xml" > SHA256SUMS
       - name: Publish to GitHub Packages
         env:
           GITHUB_ACTOR: ${{ github.actor }}
@@ -61,6 +65,8 @@ jobs:
           "target/jgit-config-${RELEASE_VERSION}-sources.jar"
           "target/jgit-config-${RELEASE_VERSION}-javadoc.jar"
           "target/jgit-config-${RELEASE_VERSION}.pom"
+          "target/jgit-config-${RELEASE_VERSION}-bom.json"
+          "target/jgit-config-${RELEASE_VERSION}-bom.xml"
           target/SHA256SUMS
           --title "jgit-config ${RELEASE_VERSION}"
           --generate-notes

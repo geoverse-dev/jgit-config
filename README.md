@@ -16,7 +16,7 @@ The HTML report is generated at `target/site/jacoco/index.html`.
 <dependency>
   <groupId>dev.geoverse</groupId>
   <artifactId>jgit-config</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.3.0-SNAPSHOT</version>
 </dependency>
 ```
 

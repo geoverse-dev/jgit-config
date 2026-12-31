@@ -21,6 +21,26 @@ Activation requires a clean tree and existing recovery commit. Validate old and 
 activationState() exposes a best-effort journal in .git/gitconfig-activation.properties. Pending or failed recovery blocks subsequent mutations, including after reopening the repository. This detects interrupted work; it does not provide automatic crash recovery or filesystem/runtime atomicity. Restore and fastForward(revision, normalizationIdentity) can record eligible reload normalization with the explicit actor identity, including after verified compensation. fastForward(revision) retains its existing behavior without automatic normalization commits. Ignored and protected files are never removed by compensation. Host operators must review interrupted states and recover manually before clearing a journal. Hosts must exclude external Git writers and coordinate application writes; synchronization is per instance only. A branch is not an isolated runtime.
 
 ## Acceptance
+`ConfigurationSnapshot` is immutable and bounded to 20,000 files/64 MiB in total,
+with the existing 16 MiB per-blob bound. `snapshot(revision)` revalidates every
+tracked path, mode and blob. `candidateSnapshot()` checks the index and complete
+eligible working tree, including untracked additions and deletions, without
+staging it. Hosts supply `validateSnapshot` for domain references; blockers stop
+saving/publication/export, while warnings remain separate. Publication checks
+every reachable commit, not just HEAD.
+
+Snapshots support bounded full-file textual comparison, host-selected readable
+paths, strict UTF-8/binary exclusion, and ZIP export without .git metadata.
+These APIs do not make the unrestricted legacy raw diff/blob APIs safe for UI.
+`export` revalidates on each call. A host must authorize the actual download.
+
+`ConfigurationLifecycle.audit` receives timestamp/action/revision/outcome for
+executed operations; the host adds the authenticated actor and persists it.
+STARTED must be recorded before mutation; SUCCEEDED/FAILED describe the result.
+Audit failure is surfaced, never silently ignored. Audit is not atomic with Git,
+so an interrupted operation may have only STARTED and requires review.
+`ConfigurationFailure` exposes sanitized categories without raw remote errors.
+
 Hosts can attach `RemoteAccessPolicy` to an opened instance to pin exact
 destinations and a 1–300 second transport inactivity timeout. Restricted mode
 checks configured fetch/push URLs and the actual transport URI, rejects rewrite
