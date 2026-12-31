@@ -21,6 +21,8 @@ public final class GitConfig implements AutoCloseable {
     private final ConfigurationPolicy policy;
     private final ConfigurationLifecycle lifecycle;
     private RemoteAccessPolicy remotePolicy;
+    private boolean activating;
+    private final ActivationJournal activationJournal;
     private static final int MAX_FILE = 16 * 1024 * 1024;
     private static final String BEGIN = "# BEGIN JGIT-CONFIG MANAGED", END = "# END JGIT-CONFIG MANAGED";
     public record RepositoryInfo(Path root, String branch, String commit) {}
@@ -52,6 +54,7 @@ public final class GitConfig implements AutoCloseable {
     }
     private GitConfig(Git git, ConfigurationPolicy policy, ConfigurationLifecycle lifecycle) throws IOException {
         this.git=git; this.repo=git.getRepository(); this.root=repo.getWorkTree().toPath().toRealPath(); this.policy=Objects.requireNonNull(policy); this.lifecycle=Objects.requireNonNull(lifecycle);
+        this.activationJournal=new ActivationJournal(repo.getDirectory().toPath());
     }
     public static GitConfig open(Path path, ConfigurationPolicy policy, ConfigurationLifecycle lifecycle) throws Exception {
         Git git=Git.open(path.toFile()); try { GitConfig c=new GitConfig(git,policy,lifecycle); if(!c.root.equals(path.toRealPath())) throw new IOException("Expected repository root"); return c; } catch(Exception e){git.close();throw e;}
@@ -86,8 +89,8 @@ public final class GitConfig implements AutoCloseable {
     private List<Revision> refs(List<Ref> refs) {return refs.stream().map(r->new Revision(Repository.shortenRefName(r.getName()),r.getObjectId().name())).toList();}
     public synchronized List<Revision> branches() throws Exception{return refs(git.branchList().call());}
     public synchronized List<Revision> versions() throws Exception{return refs(git.tagList().call());}
-    public synchronized void createBranch(String name,String ref) throws Exception{git.branchCreate().setName(name).setStartPoint(resolve(ref)).call();}
-    public synchronized void createVersion(String name,String ref) throws Exception{try(RevWalk w=new RevWalk(repo)){git.tag().setName(name).setObjectId(w.parseCommit(ObjectId.fromString(resolve(ref)))).setAnnotated(false).call();}}
+    public synchronized void createBranch(String name,String ref) throws Exception{safeState();git.branchCreate().setName(name).setStartPoint(resolve(ref)).call();}
+    public synchronized void createVersion(String name,String ref) throws Exception{safeState();try(RevWalk w=new RevWalk(repo)){git.tag().setName(name).setObjectId(w.parseCommit(ObjectId.fromString(resolve(ref)))).setAnnotated(false).call();}}
     private CanonicalTreeParser tree(String ref) throws Exception {try(RevWalk w=new RevWalk(repo);ObjectReader r=repo.newObjectReader()){CanonicalTreeParser p=new CanonicalTreeParser();p.reset(r,w.parseCommit(ObjectId.fromString(resolve(ref))).getTree());return p;}}
     public synchronized String diff(String from,String to) throws Exception {try(ByteArrayOutputStream out=new ByteArrayOutputStream();DiffFormatter f=new DiffFormatter(out)){f.setRepository(repo);f.format(tree(from),tree(to));return out.toString(java.nio.charset.StandardCharsets.UTF_8);}}
     public synchronized List<RevisionChange> revisionChanges(String ref) throws Exception {try(RevWalk walk=new RevWalk(repo);ObjectReader reader=repo.newObjectReader();DiffFormatter formatter=new DiffFormatter(DisabledOutputStream.INSTANCE)){RevCommit commit=walk.parseCommit(ObjectId.fromString(resolve(ref)));AbstractTreeIterator before=commit.getParentCount()==0?new EmptyTreeIterator():parser(reader,walk.parseCommit(commit.getParent(0).getId()).getTree());AbstractTreeIterator after=parser(reader,commit.getTree());formatter.setRepository(repo);return formatter.scan(before,after).stream().map(entry->new RevisionChange(entry.getChangeType()==DiffEntry.ChangeType.DELETE?entry.getOldPath():entry.getNewPath(),entry.getChangeType().name())).toList();}}
@@ -99,22 +102,72 @@ public final class GitConfig implements AutoCloseable {
     private void validateBlob(String path,FileMode mode,ObjectId id) throws Exception {if(policy.protectedPath(path)||!(mode.equals(FileMode.REGULAR_FILE)||mode.equals(FileMode.EXECUTABLE_FILE)))throw new IOException("Forbidden tracked path or mode: "+path);policy.validator().validate(path,repo.open(id,Constants.OBJ_BLOB).getBytes(MAX_FILE));}
     private void validateTree(String ref) throws Exception {if(ref==null)return;try(TreeWalk w=new TreeWalk(repo)){w.addTree(tree(ref));w.setRecursive(true);while(w.next())validateBlob(w.getPathString(),w.getFileMode(0),w.getObjectId(0));}}
     private void validateIndex() throws Exception {DirCache cache=repo.readDirCache();for(int i=0;i<cache.getEntryCount();i++){DirCacheEntry e=cache.getEntry(i);if(e.getStage()!=0)throw new IOException("Unmerged index");validateBlob(e.getPathString(),e.getFileMode(),e.getObjectId());}}
-    private void safeState() throws IOException {if(repo.getRepositoryState()!=RepositoryState.SAFE)throw new IOException("Repository operation in progress");}
+    public synchronized ActivationState activationState() throws IOException { return activationJournal.read(); }
+    private void safeState() throws IOException {
+        if(repo.getRepositoryState()!=RepositoryState.SAFE)throw new IOException("Repository operation in progress");
+        if(!activating && activationJournal.read().requiresRecovery())throw new IOException("Previous activation requires operator recovery");
+    }
     private void clean() throws Exception {safeState();if(!git.status().call().isClean())throw new IOException("Working tree must be clean");}
     public synchronized Commit commit(String message,Identity author) throws Exception {return commit(message,author,false);}
     private Commit commit(String message,Identity author,boolean allowEmpty) throws Exception {safeState();if(message.isBlank())throw new IllegalArgumentException("Empty message");if(info().branch()==null)throw new IOException("Detached HEAD");validateTree(head());org.eclipse.jgit.api.Status s=git.status().call();Set<String> paths=new HashSet<>(s.getUntracked());paths.addAll(s.getModified());paths.addAll(s.getAdded());paths.addAll(s.getChanged());for(String p:paths){if(policy.protectedPath(p))throw new IOException("Protected path: "+p);Path f=root.resolve(p);if(Files.isSymbolicLink(f))throw new IOException("Symlink: "+p);if(Files.isRegularFile(f)){if(Files.size(f)>MAX_FILE)throw new IOException("File too large: "+p);policy.validator().validate(p,Files.readAllBytes(f));}}git.add().addFilepattern(".").call();git.add().setUpdate(true).addFilepattern(".").call();validateIndex();RevCommit c=git.commit().setMessage(message).setAuthor(author.name(),author.email()).setCommitter(author.name(),author.email()).setAllowEmpty(allowEmpty).call();return new Commit(c.name(),author.name(),Instant.ofEpochSecond(c.getCommitTime()),message);}
     /** Discards eligible working-tree changes without deleting ignored or policy-protected files. */
     public synchronized void discardChanges() throws Exception {safeState();String current=head();if(current==null)throw new IOException("No recovery commit");org.eclipse.jgit.api.Status status=git.status().call();for(String p:status.getUntracked()){if(policy.protectedPath(p))throw new IOException("Protected untracked path: "+p);Path file=root.resolve(p).normalize();if(!file.startsWith(root)||Files.isSymbolicLink(file)||!Files.isRegularFile(file))throw new IOException("Unsafe untracked path: "+p);if(Files.size(file)>MAX_FILE)throw new IOException("File too large: "+p);policy.validator().validate(p,Files.readAllBytes(file));Files.delete(file);}git.reset().setMode(ResetCommand.ResetType.HARD).setRef(current).call();if(!git.status().call().isClean())throw new IOException("Working tree still has changes");}
-    public synchronized void updateIgnoreRules(List<String> custom) throws Exception {Path file=root.resolve(".gitignore");if(Files.isSymbolicLink(file))throw new IOException("Symlink ignore file");for(String s:custom)if(s.contains("\n")||s.contains("\r")||s.equals(BEGIN)||s.equals(END))throw new IllegalArgumentException("Invalid rule");String text=String.join("\n",custom)+"\n"+BEGIN+"\n"+String.join("\n",policy.ignoreRules())+"\n"+END+"\n";Files.writeString(file,text);}
+    public synchronized void updateIgnoreRules(List<String> custom) throws Exception {safeState();Path file=root.resolve(".gitignore");if(Files.isSymbolicLink(file))throw new IOException("Symlink ignore file");for(String s:custom)if(s.contains("\n")||s.contains("\r")||s.equals(BEGIN)||s.equals(END))throw new IllegalArgumentException("Invalid rule");String text=String.join("\n",custom)+"\n"+BEGIN+"\n"+String.join("\n",policy.ignoreRules())+"\n"+END+"\n";Files.writeString(file,text);}
     public synchronized void activateBranch(String branch) throws Exception {String ref="refs/heads/"+branch;activate(resolve(ref),"checkout",()->git.checkout().setName(branch).call());}
     public synchronized void checkout(String ref) throws Exception {String id=resolve(ref);activate(id,"checkout",()->git.checkout().setName(id).call());}
-    public synchronized void restore(String ref,String message,Identity author) throws Exception {String id=resolve(ref);if(info().branch()==null)throw new IOException("Detached HEAD");activate(id,"restore",()->{String branch=info().branch(); git.checkout().setName(id).call(); RefUpdate.Result linked=repo.updateRef(Constants.HEAD).link("refs/heads/"+branch); if(linked!=RefUpdate.Result.NEW && linked!=RefUpdate.Result.FORCED && linked!=RefUpdate.Result.NO_CHANGE) throw new IOException("Cannot restore branch link: "+linked);},()->commit(message,author,true));}
+    public synchronized void restore(String ref,String message,Identity author) throws Exception {String id=resolve(ref);if(info().branch()==null)throw new IOException("Detached HEAD");activate(id,"restore",()->{String branch=info().branch(); git.checkout().setName(id).call(); RefUpdate.Result linked=repo.updateRef(Constants.HEAD).link("refs/heads/"+branch); if(linked!=RefUpdate.Result.NEW && linked!=RefUpdate.Result.FORCED && linked!=RefUpdate.Result.NO_CHANGE) throw new IOException("Cannot restore branch link: "+linked);},()->commit(message,author,true),author);}
     @FunctionalInterface private interface Action {void run() throws Exception;}
     private void activate(String target,String operation,Action action) throws Exception {activate(target,operation,action,()->{});}
-    private void activate(String target,String operation,Action action,Action finishActivation) throws Exception {clean();String old=head();String branch=info().branch();if(old==null)throw new IOException("No recovery commit");validateTree(old);validateTree(target);ConfigurationLifecycle.Context ctx=new ConfigurationLifecycle.Context(old,target,operation);boolean started=false;Exception failure=null;try{lifecycle.beforeActivation(ctx);clean();started=true;action.run();lifecycle.validate(ctx);lifecycle.afterActivation(ctx);finishActivation.run();}catch(Exception e){failure=e;if(started){try{if(branch!=null){git.reset().setMode(ResetCommand.ResetType.HARD).setRef(head()).call();git.checkout().setName(branch).setForced(true).call();git.reset().setMode(ResetCommand.ResetType.HARD).setRef(old).call();}else git.checkout().setName(old).setForced(true).call();lifecycle.onRollback(ctx);}catch(Exception recovery){e.addSuppressed(recovery);}}throw e;}finally{try{lifecycle.finished(ctx);}catch(Exception e){if(failure!=null)failure.addSuppressed(e);else throw e;}}}
+    private void activate(String target,String operation,Action action,Action finishActivation) throws Exception {
+        activate(target,operation,action,finishActivation,null);
+    }
+    private void activate(String target,String operation,Action action,Action finishActivation,Identity recoveryIdentity) throws Exception {
+        clean();String old=head(),branch=info().branch();
+        if(old==null)throw new IOException("No recovery commit");
+        validateTree(old);validateTree(target);
+        ConfigurationLifecycle.Context ctx=new ConfigurationLifecycle.Context(old,target,operation);
+        boolean started=false;Exception failure=null;
+        activationJournal.write(ActivationState.Phase.PREPARING,ctx,old);
+        activating=true;
+        try {
+            lifecycle.beforeActivation(ctx);clean();
+            activationJournal.write(ActivationState.Phase.APPLYING,ctx,old);
+            started=true;action.run();lifecycle.validate(ctx);lifecycle.afterActivation(ctx);
+            activationJournal.write(ActivationState.Phase.VERIFYING,ctx,head());
+            lifecycle.verifyActivation(ctx);finishActivation.run();
+            activationJournal.write(ActivationState.Phase.VERIFIED,ctx,head());
+        } catch(Exception error) {
+            failure=error;
+            if(started) {
+                try {
+                    activationJournal.write(ActivationState.Phase.RECOVERING,ctx,head());
+                    if(branch!=null) {
+                        git.reset().setMode(ResetCommand.ResetType.HARD).setRef(head()).call();
+                        git.checkout().setName(branch).setForced(true).call();
+                        git.reset().setMode(ResetCommand.ResetType.HARD).setRef(old).call();
+                    } else git.checkout().setName(old).setForced(true).call();
+                    discardChanges();
+                    lifecycle.onRollback(ctx);lifecycle.verifyRollback(ctx);
+                    if(recoveryIdentity!=null && !git.status().call().isClean())commit("Record verified recovery normalization",recoveryIdentity);
+                    activationJournal.write(ActivationState.Phase.RECOVERED,ctx,head());
+                } catch(Exception recovery) {
+                    error.addSuppressed(recovery);
+                    try{activationJournal.write(ActivationState.Phase.RECOVERY_REQUIRED,ctx,head());}
+                    catch(Exception journalFailure){error.addSuppressed(journalFailure);}
+                }
+            } else activationJournal.write(ActivationState.Phase.FAILED,ctx,head());
+            throw error;
+        } finally {
+            try{lifecycle.finished(ctx);}
+            catch(Exception finished){
+                activationJournal.write(ActivationState.Phase.RECOVERY_REQUIRED,ctx,head());
+                if(failure!=null)failure.addSuppressed(finished);else throw finished;
+            } finally {activating=false;}
+        }
+    }
     public synchronized void configureRemoteAccess(RemoteAccessPolicy access) { remotePolicy=Objects.requireNonNull(access); }
     private void remoteName(String name) { if(name==null || !name.matches("[A-Za-z0-9][A-Za-z0-9._-]*"))throw new IllegalArgumentException("Invalid remote name"); }
-    public synchronized void addRemote(String name,String url) throws Exception {remoteName(name);safeUrl(url);if(remotePolicy!=null)remotePolicy.check(url);git.remoteAdd().setName(name).setUri(new URIish(url)).call();}
+    public synchronized void addRemote(String name,String url) throws Exception {safeState();remoteName(name);safeUrl(url);if(remotePolicy!=null)remotePolicy.check(url);git.remoteAdd().setName(name).setUri(new URIish(url)).call();}
     public synchronized List<Remote> remotes() throws Exception {List<Remote> out=new ArrayList<>();for(RemoteConfig r:git.remoteList().call())for(URIish u:r.getURIs())out.add(new Remote(r.getName(),u.setPass(null).setUser(null).toString().replaceFirst("[?#].*$","")));return List.copyOf(out);}
     private void checkRemote(String name) throws Exception {
         remoteName(name);
@@ -152,6 +205,7 @@ public final class GitConfig implements AutoCloseable {
         return new RemoteState(branch,local,other.name(),ahead,behind);
     }
     public synchronized void fetch(String remote,Credentials credentials) throws Exception {
+        safeState();
         checkRemote(remote);
         FetchCommand command=transport(git.fetch().setRemote(remote).setTagOpt(TagOpt.NO_TAGS).setRemoveDeletedRefs(true)
                 .setRefSpecs(new RefSpec("+refs/heads/*:refs/remotes/"+remote+"/*")));
@@ -162,11 +216,24 @@ public final class GitConfig implements AutoCloseable {
         if(info().branch()==null || head()==null)throw new IOException("A saved local branch is required");
         if(!Repository.isValidRefName("refs/heads/"+branch))throw new IllegalArgumentException("Invalid branch");
         fetch(remote,credentials);String target=resolve("refs/remotes/"+remote+"/"+branch);
+        fastForward(target);
+    }
+    /** Activate a previously fetched immutable commit without contacting a remote. */
+    public synchronized void fastForward(String revision) throws Exception {
+        fastForward(revision,null);
+    }
+    /** Optionally record policy-validated host normalization after successful verification. */
+    public synchronized void fastForward(String revision,Identity normalizationIdentity) throws Exception {
+        clean();String target=resolve(revision);
+        if(info().branch()==null || head()==null)throw new IOException("A saved local branch is required");
         try(RevWalk w=new RevWalk(repo)){if(!w.isMergedInto(w.parseCommit(ObjectId.fromString(head())),w.parseCommit(ObjectId.fromString(target))))throw new IOException("Not a fast-forward");}
         if(head().equals(target))return;
-        activate(target,"pull",()->git.merge().include(ObjectId.fromString(target)).setFastForward(MergeCommand.FastForwardMode.FF_ONLY).call());
+        activate(target,"pull",()->git.merge().include(ObjectId.fromString(target)).setFastForward(MergeCommand.FastForwardMode.FF_ONLY).call(),()->{
+            if(normalizationIdentity!=null && !git.status().call().isClean())commit("Record verified catalog reload normalization",normalizationIdentity);
+        },normalizationIdentity);
     }
     public synchronized void push(String remote,Credentials credentials) throws Exception {
+        safeState();
         checkRemote(remote);String branch=info().branch();if(branch==null)throw new IOException("Detached HEAD");
         for(RevCommit c:git.log().call())validateTree(c.name());
         PushCommand command=transport(git.push().setRemote(remote).setForce(false).setRefSpecs(new RefSpec("refs/heads/"+branch+":refs/heads/"+branch)));
